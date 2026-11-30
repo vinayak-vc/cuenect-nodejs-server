@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { SlideshowEngine } = require("./slideshowEngine");
 const os = require("os");
 const http = require("http");
 const crypto = require("crypto");
@@ -126,7 +127,14 @@ const STAGE_MUTATING_EVENTS = new Set([
   "hologram-environment-action",
   "hologram-quality-tier-action",
   "hologram-model-transform",
-  "hologram-metadata-action"
+  "hologram-metadata-action",
+  // Relay-driven slideshow commands (handled in setupSocketIOEvents; they are not relayed to other sockets).
+  "slideshow-start",
+  "slideshow-stop",
+  "slideshow-next",
+  "slideshow-prev",
+  "slideshow-pause",
+  "slideshow-resume"
 ]);
 
 /**
@@ -168,6 +176,45 @@ function loadOrCreateStageSecret(file, persist) {
     }
   }
   return created;
+}
+
+/**
+ * Folder for the relay's saved state (stage registry, playlist, template cards).
+ *
+ * A packaged relay used to write next to its own exe, which lives inside the Unity install folder; the installer wipes
+ * that folder on every update, so the state was lost. Packaged builds now use a per-user folder the installer never
+ * touches. CUENECT_CONFIG_DIR overrides; running from source keeps the old <repo>/config location.
+ */
+function resolveConfigDir() {
+  if (process.env.CUENECT_CONFIG_DIR) return process.env.CUENECT_CONFIG_DIR;
+  const legacy = path.join(process.pkg ? path.dirname(process.execPath) : path.join(__dirname, ".."), "config");
+  if (!process.pkg) return legacy;
+  const os = require("os");
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    return path.join(process.env.LOCALAPPDATA, "Cuenect", "config");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "Cuenect", "config");
+  }
+  return path.join(os.homedir(), ".cuenect", "config");
+}
+
+/** Copies state files left in the old next-to-the-exe folder into the new one, once. Never overwrites, never deletes. */
+function migrateLegacyConfig(newDir, legacyDir) {
+  if (path.resolve(newDir) === path.resolve(legacyDir)) return;
+  for (const name of ["stage-registry.json", "playlist.json", "template-instances.json"]) {
+    const from = path.join(legacyDir, name);
+    const to = path.join(newDir, name);
+    try {
+      if (fs.existsSync(from) && !fs.existsSync(to)) {
+        fs.mkdirSync(newDir, { recursive: true });
+        fs.copyFileSync(from, to);
+        console.log("[SignalingServer] Migrated " + name + " to " + newDir);
+      }
+    } catch (err) {
+      console.warn("[SignalingServer] Could not migrate " + name + ": " + err.message);
+    }
+  }
 }
 
 const RELAYABLE_EVENTS = new Set([
@@ -244,9 +291,290 @@ class SignalingServer {
 
     // Hardware/System persistent mapping: systemId -> { stageId, displayName, group }
     this.systemToStage = new Map();
-    const baseConfigDir = process.pkg ? path.dirname(process.execPath) : path.join(__dirname, "..");
-    this.stageRegistryFilePath = path.join(baseConfigDir, "config", "stage-registry.json");
+    const configDir = options.configDir || resolveConfigDir();
+    migrateLegacyConfig(configDir, path.join(process.pkg ? path.dirname(process.execPath) : path.join(__dirname, ".."), "config"));
+    this.stageRegistryFilePath = path.join(configDir, "stage-registry.json");
     this.loadSystemRegistry();
+
+    // Shared slideshow playlist: one list for every controller, persisted so it survives tab closes and restarts.
+    this.playlistFilePath = path.join(configDir, "playlist.json");
+    this.playlist = { ids: [], slideDuration: 5, updatedAt: 0, initialized: false };
+    this.loadPlaylist();
+
+    // Shared template-instance index (cards under each template). Records are small; heavy data stays in the asset store.
+    this.templateInstancesFilePath = path.join(configDir, "template-instances.json");
+    this.templateInstances = [];
+    this.templateInstancesInitialized = false;
+    this.loadTemplateInstances();
+
+    // Latest webview / live-player state each stage reported, so a controller that connects later (a reopened tab, a
+    // second system) sees what is playing without waiting for the next change. Unity stays the player; this only mirrors.
+    this.webviewState = new Map();
+
+    this.slideshow = new SlideshowEngine({
+      getPlaylist: () => ({ ids: this.playlist.ids, slideDuration: this.playlist.slideDuration }),
+      resolveAsset: (id) => this.resolveSlideshowAsset(id),
+      loadOnStage: (asset, targets) => this.loadSlideshowAssetOnStage(asset, targets),
+      onState: (state) => this.broadcastToControllers("slideshow-state", state)
+    });
+  }
+
+  /**
+   * Remembers the stage's latest WebviewStatus# / WebviewMediaState# message. Keyed by stage identity so a Unity
+   * reconnect (new socket, same stage) keeps updating the same entry. An empty media state means the player closed.
+   */
+  cacheWebviewMessage(socketId, message) {
+    const isStatus = message.startsWith("WebviewStatus#");
+    const isMedia = message.startsWith("WebviewMediaState#");
+    if ((!isStatus && !isMedia) || message.length > 200000) {
+      return;
+    }
+    const key = this.socketToStageId.get(socketId) || socketId;
+    const entry = this.webviewState.get(key) || { status: null, media: null, statusAt: 0, mediaAt: 0 };
+    const now = Date.now();
+    if (isStatus) {
+      entry.status = message;
+      entry.statusAt = now;
+    } else {
+      const body = message.substring(message.indexOf("#") + 1).trim();
+      entry.media = body === "" || body === "{}" ? null : message;
+      entry.mediaAt = now;
+    }
+    this.webviewState.set(key, entry);
+  }
+
+  /**
+   * Sends the cached webview state to one controller. While a page is open Unity reports media every second, so a media
+   * entry older than 15 s means the player is gone (Unity closed or crashed) and is not replayed.
+   */
+  replayWebviewState(socket) {
+    const maxMediaAgeMs = 15000;
+    const now = Date.now();
+    const entries = Array.from(this.webviewState.values()).sort((x, y) => x.statusAt - y.statusAt);
+    for (const entry of entries) {
+      if (entry.status) {
+        socket.emit("stage-message", entry.status);
+      }
+      if (entry.media && now - entry.mediaAt <= maxMediaAgeMs) {
+        socket.emit("stage-message", entry.media);
+      }
+    }
+  }
+
+  /** Finds a playlist entry in the asset catalog, falling back to the shared template-instance cards. */
+  resolveSlideshowAsset(id) {
+    const list = this.cachedAssets && Array.isArray(this.cachedAssets.assetinformation) ? this.cachedAssets.assetinformation : [];
+    const found = list.find((a) => a && a.AssetID === id);
+    if (found) return found;
+    const inst = this.templateInstances.find((i) => i.assetId === id || i.id === id);
+    if (inst) {
+      return {
+        AssetID: inst.assetId || inst.id,
+        AssetName: inst.assetName,
+        ThumbnailImagePath: inst.thumbUrl,
+        ModelPath: inst.thumbUrl,
+        Category: 1,
+        videoDuration: 0,
+        metadata: { title: inst.assetName, templateId: inst.templateId }
+      };
+    }
+    return null;
+  }
+
+  broadcastToControllers(eventName, payload) {
+    for (const [socketId, role] of this.roles.entries()) {
+      if (role === "controller") {
+        this.io.to(socketId).emit(eventName, payload);
+      }
+    }
+  }
+
+  /** Emits to stage-role sockets. "*" reaches every stage (registered or not); otherwise only the named stages or groups. */
+  emitToStages(eventName, data, targets) {
+    const list = (Array.isArray(targets) ? targets : [targets]).filter((t) => typeof t === "string" && t.trim().length > 0);
+    const everyone = list.length === 0 || list.includes("*") || list.includes("all");
+    if (everyone) {
+      for (const [socketId, role] of this.roles.entries()) {
+        if (role === "stage") {
+          this.io.to(socketId).emit(eventName, data);
+        }
+      }
+      return;
+    }
+    let broadcaster = this.io;
+    for (const target of list) {
+      const trimmed = target.trim();
+      broadcaster = broadcaster.to(trimmed.startsWith("stage:") || trimmed.startsWith("group:") ? trimmed : `stage:${trimmed}`);
+    }
+    broadcaster.emit(eventName, data);
+  }
+
+  /** Sends the same load commands the web client sends for a manual load, so the stage cannot tell the difference. */
+  loadSlideshowAssetOnStage(asset, targets) {
+    const category = Number.isFinite(Number(asset.Category)) ? Number(asset.Category) : 1;
+    this.emitToStages("hologram-asset-action", {
+      uuid: asset.AssetID,
+      title: asset.AssetName,
+      name: asset.ModelPath || asset.AssetName,
+      action: asset.ModelPath || asset.AssetName,
+      thumb_image: asset.ThumbnailImagePath || "",
+      type: String(category),
+      smithsonianId: asset.smithsonianId || "",
+      metadata: asset.metadata || null
+    }, targets);
+    this.emitToStages("hologram-metadata-action", {
+      visible: false,
+      fullScreen: false,
+      assetId: asset.AssetID,
+      title: asset.AssetName,
+      metadata: category === 0 ? asset.metadata || null : null
+    }, targets);
+    if (category === 0) {
+      this.emitToStages("hologram-action", { action: "rotate" }, targets);
+    }
+    if (this.dashboard) {
+      this.dashboard.incrementMessage("SLIDESHOW", `Showing "${asset.AssetName}"`);
+    }
+  }
+
+  loadTemplateInstances() {
+    try {
+      if (fs.existsSync(this.templateInstancesFilePath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.templateInstancesFilePath, "utf8"));
+        if (Array.isArray(parsed)) {
+          this.templateInstances = parsed.map((r) => this.sanitizeTemplateInstance(r)).filter(Boolean);
+          this.templateInstancesInitialized = true;
+        }
+      }
+    } catch (err) {
+      console.warn("[SignalingServer] Could not load template-instances.json:", err.message);
+    }
+  }
+
+  saveTemplateInstancesToDisk() {
+    try {
+      const dir = path.dirname(this.templateInstancesFilePath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = this.templateInstancesFilePath + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(this.templateInstances), "utf8");
+      fs.renameSync(tmp, this.templateInstancesFilePath);
+      return true;
+    } catch (err) {
+      console.warn("[SignalingServer] Could not save template-instances.json:", err.message);
+      return false;
+    }
+  }
+
+  /** Validates one untrusted template-instance record. Returns a clean copy or null when malformed. */
+  sanitizeTemplateInstance(record) {
+    if (!record || typeof record !== "object") return null;
+    const text = (v, max) => (typeof v === "string" && v.length <= max ? v : null);
+    const id = text(record.id, 200);
+    const templateId = text(record.templateId, 200);
+    const assetName = text(record.assetName, 300);
+    if (!id || !templateId || assetName === null) return null;
+
+    const clean = {
+      id,
+      templateId,
+      assetName,
+      createdAt: Number.isFinite(Number(record.createdAt)) ? Number(record.createdAt) : Date.now(),
+      // Oversized thumbnails are dropped rather than rejected so the card still syncs.
+      thumbUrl: typeof record.thumbUrl === "string" && record.thumbUrl.length <= 120000 ? record.thumbUrl : ""
+    };
+    const templateTitle = text(record.templateTitle, 300);
+    if (templateTitle) clean.templateTitle = templateTitle;
+    const assetId = text(record.assetId, 300);
+    if (assetId) clean.assetId = assetId;
+
+    if (record.fieldValues && typeof record.fieldValues === "object" && !Array.isArray(record.fieldValues)) {
+      const entries = Object.entries(record.fieldValues).slice(0, 100);
+      const fields = {};
+      for (const [k, v] of entries) {
+        if (typeof v === "string" && k.length <= 100 && v.length <= 2000) fields[k] = v;
+      }
+      clean.fieldValues = fields;
+    }
+    if (record.projectData && typeof record.projectData === "object") {
+      try {
+        if (JSON.stringify(record.projectData).length <= 500000) clean.projectData = record.projectData;
+      } catch {
+        // unserializable project data is dropped
+      }
+    }
+    return clean;
+  }
+
+  upsertTemplateInstance(clean) {
+    const idx = this.templateInstances.findIndex(
+      (i) => i.id === clean.id || (clean.assetId && i.assetId && i.assetId === clean.assetId)
+    );
+    if (idx >= 0) {
+      this.templateInstances[idx] = { ...this.templateInstances[idx], ...clean };
+    } else {
+      this.templateInstances.unshift(clean);
+    }
+    if (this.templateInstances.length > 300) {
+      this.templateInstances.sort((x, y) => y.createdAt - x.createdAt);
+      this.templateInstances.length = 300;
+    }
+    this.templateInstancesInitialized = true;
+  }
+
+  getTemplateInstancesPayload() {
+    return { instances: this.templateInstances, initialized: this.templateInstancesInitialized };
+  }
+
+  loadPlaylist() {
+    try {
+      if (fs.existsSync(this.playlistFilePath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.playlistFilePath, "utf8"));
+        const clean = this.sanitizePlaylist(parsed);
+        if (clean) {
+          this.playlist = { ...clean, updatedAt: Number(parsed.updatedAt) || 0, initialized: true };
+        }
+      }
+    } catch (err) {
+      console.warn("[SignalingServer] Could not load playlist.json:", err.message);
+    }
+  }
+
+  savePlaylistToDisk() {
+    try {
+      const dir = path.dirname(this.playlistFilePath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = this.playlistFilePath + ".tmp";
+      const body = { ids: this.playlist.ids, slideDuration: this.playlist.slideDuration, updatedAt: this.playlist.updatedAt };
+      fs.writeFileSync(tmp, JSON.stringify(body, null, 2), "utf8");
+      fs.renameSync(tmp, this.playlistFilePath);
+      return true;
+    } catch (err) {
+      console.warn("[SignalingServer] Could not save playlist.json:", err.message);
+      return false;
+    }
+  }
+
+  /** Validates untrusted playlist input from a socket. Returns { ids, slideDuration } or null when malformed. */
+  sanitizePlaylist(payload) {
+    if (!payload || typeof payload !== "object" || !Array.isArray(payload.ids)) return null;
+    if (payload.ids.length > 500) return null;
+    const ids = [];
+    for (const id of payload.ids) {
+      if (typeof id !== "string" || id.length === 0 || id.length > 300) return null;
+      ids.push(id);
+    }
+    const duration = Number(payload.slideDuration);
+    const slideDuration = Number.isFinite(duration) ? Math.min(3600, Math.max(1, Math.round(duration))) : 5;
+    return { ids, slideDuration };
+  }
+
+  getPlaylistPayload() {
+    return {
+      ids: this.playlist.ids,
+      slideDuration: this.playlist.slideDuration,
+      updatedAt: this.playlist.updatedAt,
+      initialized: this.playlist.initialized
+    };
   }
 
   loadSystemRegistry() {
@@ -1970,6 +2298,112 @@ class SignalingServer {
         }
       });
 
+      // ── Shared playlist ────────────────────────────────────────────────
+      socket.on("playlist-get", (callback) => {
+        const payload = this.getPlaylistPayload();
+        if (typeof callback === "function") {
+          callback(payload);
+        } else {
+          socket.emit("playlist-update", payload);
+        }
+      });
+
+      socket.on("playlist-save", (payload) => {
+        if (this.roles.get(socket.id) !== "controller") {
+          return;
+        }
+        const clean = this.sanitizePlaylist(payload);
+        if (!clean) {
+          if (this.dashboard) this.dashboard.log("WARN", "Rejected malformed playlist-save payload");
+          return;
+        }
+        this.playlist = { ...clean, updatedAt: Date.now(), initialized: true };
+        this.savePlaylistToDisk();
+        socket.broadcast.emit("playlist-update", this.getPlaylistPayload());
+        this.slideshow.playlistChanged();
+        if (this.dashboard) {
+          this.dashboard.incrementMessage("PLAYLIST", `Saved shared playlist (${clean.ids.length} items)`);
+        }
+      });
+
+      // ── Relay-driven slideshow ─────────────────────────────────────────
+      socket.on("slideshow-get", (callback) => {
+        const state = this.slideshow.getState();
+        if (typeof callback === "function") {
+          callback(state);
+        } else {
+          socket.emit("slideshow-state", state);
+        }
+      });
+
+      const slideshowCommands = {
+        "slideshow-start": (payload) => {
+          const index = payload && Number.isInteger(payload.index) ? payload.index : 0;
+          const targets = payload && (typeof payload.targets === "string" || Array.isArray(payload.targets)) ? payload.targets : "*";
+          const started = this.slideshow.start(index, targets, this.activeSocketIOUsers.get(socket.id) || "");
+          if (!started) {
+            socket.emit("slideshow-error", { message: "Playlist is empty or none of its assets exist" });
+          }
+        },
+        "slideshow-stop": () => this.slideshow.stop(),
+        "slideshow-next": () => this.slideshow.next(),
+        "slideshow-prev": () => this.slideshow.prev(),
+        "slideshow-pause": () => this.slideshow.pause(),
+        "slideshow-resume": () => this.slideshow.resume()
+      };
+      for (const [commandName, run] of Object.entries(slideshowCommands)) {
+        socket.on(commandName, (payload) => {
+          if (this.roles.get(socket.id) !== "controller") {
+            return;
+          }
+          if (this.isBlockedByControlLock(socket, commandName)) {
+            this.rejectBlockedCommand(socket, commandName);
+            return;
+          }
+          run(payload);
+        });
+      }
+
+      // ── Shared template instances ──────────────────────────────────────
+      socket.on("template-instances-get", (callback) => {
+        const payload = this.getTemplateInstancesPayload();
+        if (typeof callback === "function") {
+          callback(payload);
+        } else {
+          socket.emit("template-instances-update", payload);
+        }
+      });
+
+      socket.on("template-instance-save", (record) => {
+        if (this.roles.get(socket.id) !== "controller") {
+          return;
+        }
+        const clean = this.sanitizeTemplateInstance(record);
+        if (!clean) {
+          if (this.dashboard) this.dashboard.log("WARN", "Rejected malformed template-instance-save payload");
+          return;
+        }
+        this.upsertTemplateInstance(clean);
+        this.saveTemplateInstancesToDisk();
+        socket.broadcast.emit("template-instances-update", this.getTemplateInstancesPayload());
+      });
+
+      socket.on("template-instance-delete", (payload) => {
+        if (this.roles.get(socket.id) !== "controller") {
+          return;
+        }
+        const id = payload && typeof payload.id === "string" && payload.id.length <= 300 ? payload.id : null;
+        if (!id) {
+          return;
+        }
+        const before = this.templateInstances.length;
+        this.templateInstances = this.templateInstances.filter((i) => i.id !== id && i.assetId !== id);
+        if (this.templateInstances.length !== before) {
+          this.saveTemplateInstancesToDisk();
+          socket.broadcast.emit("template-instances-update", this.getTemplateInstancesPayload());
+        }
+      });
+
       socket.on("stage-purge-offline", () => {
         let changed = false;
         for (const [sId, s] of this.stages.entries()) {
@@ -2038,6 +2472,10 @@ class SignalingServer {
         // Deliver catalog and stage roster to controller sockets
         if (role === "controller") {
           socket.emit("stage-roster-update", { stages: stageRoster });
+          socket.emit("playlist-update", this.getPlaylistPayload());
+          socket.emit("template-instances-update", this.getTemplateInstancesPayload());
+          socket.emit("slideshow-state", this.slideshow.getState());
+          this.replayWebviewState(socket);
           if (this.cachedAssets) {
             socket.emit("hologram-asset-list", this.cachedAssets);
             const assetStr = typeof this.cachedAssets === "string" ? this.cachedAssets : JSON.stringify(this.cachedAssets);
@@ -2104,6 +2542,18 @@ class SignalingServer {
           eventName === "stage-state-update" ||
           eventName === "dispatch-command" ||
           eventName === "get-stages-roster" ||
+          eventName === "playlist-get" ||
+          eventName === "playlist-save" ||
+          eventName === "slideshow-get" ||
+          eventName === "slideshow-start" ||
+          eventName === "slideshow-stop" ||
+          eventName === "slideshow-next" ||
+          eventName === "slideshow-prev" ||
+          eventName === "slideshow-pause" ||
+          eventName === "slideshow-resume" ||
+          eventName === "template-instances-get" ||
+          eventName === "template-instance-save" ||
+          eventName === "template-instance-delete" ||
           eventName === "stage-registered" ||
           eventName === "stage-roster-update"
         ) {
@@ -2290,6 +2740,10 @@ class SignalingServer {
           if (args[0].startsWith("ReqAsset")) {
             return;
           }
+        }
+
+        if (isStage && eventName === "stage-message" && typeof args[0] === "string") {
+          this.cacheWebviewMessage(socket.id, args[0]);
         }
 
         // Broadcast to all other Socket.IO clients
